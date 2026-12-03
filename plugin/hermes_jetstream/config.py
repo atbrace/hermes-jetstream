@@ -129,6 +129,14 @@ class Settings:
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD
     connect_timeout_s: float = 10.0
     reconnect_attempts: int = -1      # -1 = never give up (outage-tolerant)
+    # hjs-rb1: reconnect/keepalive knobs (previously dataclass-only — not settable).
+    reconnect_wait_s: int = 2         # nats-py retry cadence AND supervisor backoff start
+    reconnect_max_wait_s: int = 30    # supervisor backoff cap; -1 attempts still never stop
+    # hjs-rb1: nats-py 2.16's only keepalive knob is the PING cadence; the
+    # failure detector fires after ~3 missed rounds (max_outstanding_pings=2,
+    # library-fixed), so detection ≈ 3x this value. 0 = library default
+    # (120s interval ~ 6min detection; the est-vzqhn incident lost 52s there).
+    ping_interval_s: int = 30
     lifecycle_emit: list = field(default_factory=list)   # empty = tap OFF; list kinds to enable
     lifecycle_prefix: str = "hermes"
     heartbeat_s: int = 0                    # 0 = heartbeat OFF (opt-in)
@@ -153,6 +161,11 @@ class Settings:
             subscribe_allowed=_subject_list(_expand(g("subscribe_allowed", []))),
             wake=[WakeRoute.from_dict(r) for r in (_expand(g("wake", [])) or []) if isinstance(r, dict)],
             max_payload_bytes=int(g("max_payload_bytes", DEFAULT_MAX_PAYLOAD) or DEFAULT_MAX_PAYLOAD),
+            connect_timeout_s=float(g("connect_timeout_s", 10.0) or 10.0),
+            reconnect_attempts=int(g("reconnect_attempts", -1)),
+            reconnect_wait_s=max(1, int(g("reconnect_wait_s", 2) or 2)),
+            reconnect_max_wait_s=max(2, int(g("reconnect_max_wait_s", 30) or 30)),
+            ping_interval_s=max(0, int(g("ping_interval_s", 30) or 0)),
             lifecycle_emit=_subject_list(_expand(g("lifecycle_emit", []))),
             lifecycle_prefix=str(g("lifecycle_prefix", "hermes")) or "hermes",
             heartbeat_s=max(0, int(g("heartbeat_s", 0) or 0)),
@@ -184,6 +197,22 @@ class Settings:
             base.tls_insecure_skip_verify = bool(t.get("insecure_skip_verify", base.tls_insecure_skip_verify))
         if "publish_allowed" in extra:
             base.publish_allowed = _subject_list(_expand(extra["publish_allowed"]))
+        # hjs-rb1: the reconnect/keepalive knobs ride the platform-extra overlay
+        # too — with the SAME floors as from_plugin_ctx (an overlay 0 for
+        # reconnect_wait_s would otherwise hot-loop the library's retry cadence).
+        _floors = {"connect_timeout_s": 1.0, "reconnect_attempts": None,
+                   "reconnect_wait_s": 1, "reconnect_max_wait_s": 2,
+                   "ping_interval_s": 0}
+        for key, floor in _floors.items():
+            if key in extra:
+                value = _expand(extra[key])
+                if value is None:
+                    continue
+                current = getattr(base, key)
+                v = float(value) if isinstance(current, float) else int(value)
+                if floor is not None:
+                    v = max(floor, v)
+                setattr(base, key, v)
         if "subscribe_allowed" in extra:
             base.subscribe_allowed = _subject_list(_expand(extra["subscribe_allowed"]))
         if "wake" in extra:

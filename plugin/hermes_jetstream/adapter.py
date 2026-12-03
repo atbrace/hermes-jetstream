@@ -209,10 +209,18 @@ def _build_class():
 
         async def remove_runtime_route(self, name: str) -> None:
             self._runtime_names.discard(name)
-            self._wake_durables.pop(name, None)
+            durable = self._wake_durables.pop(name, None)
             sub = self._runtime_subs.pop(name, None)
-            if sub is None:
+            if sub is None and durable is None:
                 return  # idempotent: never bound here (or already gone)
+            # hjs-rb1: retire by QUEUE identity on the bus — a handle captured
+            # before an internal rebuild is stale (the bus re-bound a fresh
+            # generation); queue identity always finds the live sub.
+            if durable is not None and self._bus is not None:
+                await self._bus.retire_wake(durable)
+                return
+            if sub is None:
+                return
             try:
                 await sub.drain()
             except Exception:
@@ -243,6 +251,11 @@ def _build_class():
             }
             if self._last_error:
                 st["last_error"] = self._last_error
+            # hjs-rb1: retrying_since appears exactly while the bus supervisor is
+            # actively retrying an outage (not as a decoration after the fact).
+            rs = self._bus.retrying_since() if self._bus is not None else None
+            if rs:
+                st["retrying_since"] = rs
             if self.settings.lifecycle_emit:
                 try:
                     from .hooks import tap_stats
