@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 from .bus import NatsBus, HAVE_NATS
 from .config import Settings
 from .envelope import GATEWAY_NONCE
-from .ledger import WakeLedger
+from .ledger import WakeLedger, WakeLedgerIO
 from .wake import WakePipeline
 from .watch import WatchRegistry
 from .runtime_routes import RuntimeRouteStore, STORE_FILENAME, tag_sources
@@ -69,6 +69,7 @@ def _build_class():
             self._bus: Optional[NatsBus] = None
             self._pipeline: Optional[WakePipeline] = None
             self._ledger = WakeLedger(_plugin_data_dir() / "wake-claims.db")
+            self._ledger_io = WakeLedgerIO()
             self._profile_name = _profile_name()
             self._watches: Optional[WatchRegistry] = None
             self._last_error: Optional[Dict[str, Any]] = None
@@ -109,8 +110,8 @@ def _build_class():
             self._pipeline = WakePipeline(
                 subscribe_allowed=self.settings.subscribe_allowed,
                 ledger=self._ledger, dispatch=self._dispatch,
-                profile_name=self._profile_name, nonce=GATEWAY_NONCE)
-            self._reconcile_lost()
+                profile_name=self._profile_name, nonce=GATEWAY_NONCE, ledger_io=self._ledger_io)
+            await self._reconcile_lost()
             self._watches = WatchRegistry(
                 policy=SubjectPolicy(self.settings.subscribe_allowed),
                 open_sub=self._bus.subscribe_ephemeral,
@@ -138,13 +139,13 @@ def _build_class():
 
         _watch_keys: Dict[str, str] = {}
 
-        def _reconcile_lost(self) -> None:
+        async def _reconcile_lost(self) -> None:
             """hjs-25g: a claimed-never-done ledger row past the reclaim window is the
             at-rest fingerprint of a crash between dispatch and ack — the wake is gone
             (the server already acked it). Say so loudly once at startup, and count it
             so the loss survives into every status surface."""
             try:
-                rows = self._ledger.reconcile_lost()
+                rows = await self._ledger_io.call(self._ledger.reconcile_lost)
             except Exception:
                 logger.debug("[jetstream] startup reconcile failed", exc_info=True)
                 return
@@ -292,7 +293,7 @@ def _build_class():
             """One sweep pass, extracted for tests (hjs-plm)."""
             if self._watches:
                 await self._watches.sweep()
-            self._ledger.prune()  # keep wake-claims.db bounded (7d done rows)
+            await self._ledger_io.call(self._ledger.prune)  # keep wake-claims.db bounded (7d done rows)
             self._last_sweep = time.time()  # hjs-plm: freshness clock
             self._write_metrics()
             await self._heartbeat()
@@ -393,6 +394,9 @@ def _build_class():
             task = getattr(self, "_sweep_task", None)
             if task:
                 task.cancel()
+                # join the sweep before close: a prune still holding the ledger gate
+                # must physically return before anything touches the database handle
+                await asyncio.gather(task, return_exceptions=True)
                 self._sweep_task = None
             if self._watches:
                 await self._watches.close_all()
@@ -404,7 +408,7 @@ def _build_class():
             with _ACTIVE_LOCK:
                 _ACTIVE.discard(self)
             self._mark_disconnected()
-            self._ledger.close()
+            await self._ledger_io.close(self._ledger.close)
 
         async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                        metadata: Optional[Dict[str, Any]] = None):
