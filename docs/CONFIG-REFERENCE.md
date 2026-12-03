@@ -2,7 +2,8 @@
 
 All keys live under `plugins.entries.hermes-jetstream.settings` (platform config under
 `platforms.jetstream.extra` overrides `servers`/`token` when the platform is enabled).
-`${VAR}` in any string expands from the Hermes `.env`.
+`${VAR}` in any string expands from the Hermes `.env`. `platforms.<name>.extra`
+overlays **any** key in this table (not just `servers`/`token`), with the same floors.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -33,6 +34,49 @@ All keys live under `plugins.entries.hermes-jetstream.settings` (platform config
 | `max_payload_bytes` | int | `32768` | Client-side emit cap (server `max_payload` also applies). |
 | `heartbeat_s` | int | `0` | Opt-in liveness heartbeat: publish a status snapshot every N seconds. `0` = off. Requires `heartbeat_subject`; disabled with a warning if the subject isn't publish-allowlisted (fail closed). |
 | `heartbeat_subject` | str | `""` | Subject for heartbeat publishes (e.g. `hermes.heartbeat`). Add it to `publish_allowed`. |
+| `connect_timeout_s` | float | `10.0` | Per-attempt TCP+connect deadline for the initial connect and every reconnect/rebuild. |
+| `reconnect_attempts` | int | `-1` | Passed to the NATS client as `max_reconnect_attempts`. `-1` = never give up. `0` stops the client library from retrying on its own — the supervisor then restores service via full client rebuild instead (reconnect still happens, paced by the supervisor's capped backoff rather than the library's loop; it costs a rebuild, not a gateway restart). |
+| `reconnect_wait_s` | int | `2` | Retry cadence: both the client's own reconnect pacing (`reconnect_time_wait`) and the START of the supervisor's capped-exponential backoff when it must rebuild. |
+| `reconnect_max_wait_s` | int | `30` | Cap on the supervisor's rebuild backoff. The backoff paces errors that surface to the supervisor (auth/TLS/consumer-domain); a plain unreachable broker is retried by the client's own connect loop at `reconnect_wait_s` cadence. |
+| `ping_interval_s` | int | `30` | Keepalive PING cadence — the silent-death detector: a half-closed transport (no RST) is declared dead after ~3 missed PING rounds (`max_outstanding_pings=2`, library-fixed), so detection ≈ 3× this value, vs the library's 120s default interval (≈ 6 min). `0` = library default. |
+
+## Outage behaviour (hjs-rb1)
+
+The bus keeps a **reconnect supervisor** beside the client library's own retry
+machinery. nats-py's reconnect task can die with an unretrieved exception
+mid-outage (estate incident est-vzqhn, 2026-12-03: 17 `ECONNREFUSED` retries,
+then silence while the broker stayed down — the wake lane lost its routes for
+the remaining ~25 minutes and only revived on a later platform connect pass).
+The supervisor treats that task's LIFETIME as untrusted external state:
+
+- it ticks every `reconnect_wait_s` seconds, acting only while the client is
+  down;
+- if the library's retry stream is alive, it stays out of the way;
+- if the task died (exception set), or the client is closed, or it is a zombie
+  (disconnected with nothing retrying — nats-py's `force_reconnect()` is a
+  silent no-op there), it says so in ONE log line and takes over: full client
+  rebuild → re-bind every wake consumer (durable consumers resume by identity,
+  so no floor loss) → run the connected hook;
+- **never stops** while `reconnect_attempts=-1`. Pacing during a plain
+  unreachable broker comes from the library's connect loop: one client-error
+  line per `reconnect_wait_s` (hour-long outages are expected, not alarming).
+  Errors that SURFACE to the supervisor (auth flips, TLS, `reconnect_attempts=0`
+  rebuilds, consumer-domain refusals at re-bind) are paced by its own backoff:
+  exponential from `reconnect_wait_s`, capped at `reconnect_max_wait_s`;
+- a half-closed transport (no RST) is caught after ~3 `ping_interval_s` rounds
+  (default 30s → ~90s, vs ~6 min at library defaults).
+
+Scope note: a supervisor rebuild re-binds **wake consumers** (the durable wake
+lane). `jetstream_watch` core subscriptions are library-managed — the library's
+own reconnect replays them, but a SUPERVISOR rebuild does not, so open watches
+after a rebuild that logged `supervisor rebuilt` (their `jetstream_status`
+entries would then report an orphaned generation).
+
+`jetstream_status` surfaces `retrying_since` (ISO-8601, UTC) while the bus is
+down and reconnect work — library OR supervisor — is in flight, and
+`reconnect_count` counts supervisor rebuilds alongside library reconnects.
+(The clock can again sit on a dead client only if the supervisor itself dies
+5× — and each of those crashes is a loud log line.)
 
 ## Publish dedupe — per-stream, not per-subject
 

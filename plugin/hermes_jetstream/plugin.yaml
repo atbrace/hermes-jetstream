@@ -34,3 +34,8 @@ config_schema:
   lifecycle_prefix: { type: str, default: "hermes" }
   heartbeat_s: { type: int, default: 0 }
   heartbeat_subject: { type: str, default: "" }
+  connect_timeout_s: { type: float, default: 10.0 }
+  reconnect_attempts: { type: int, default: -1 }
+  reconnect_wait_s: { type: int, default: 2 }
+  reconnect_max_wait_s: { type: int, default: 30 }
+  ping_interval_s: { type: int, default: 30 }
