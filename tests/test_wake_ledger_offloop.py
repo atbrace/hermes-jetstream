@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 
-from hermes_jetstream.ledger import WakeLedger
+from hermes_jetstream.ledger import WakeLedger, WakeLedgerIO
 from hermes_jetstream.wake import WakePipeline
 
 KEY = "PROOF:proof-consumer:41"
@@ -153,6 +153,36 @@ class OffLoopLedgerGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg.naks, [None])                # NAK carries a gone row
         self.assertIsNone(self.read_state())              # row durably gone before NAK
         self.assertEqual(dispatched, [("claimed",)])
+
+
+class LedgerGateCustody(unittest.IsolatedAsyncioTestCase):
+    """The gate keeps custody across cancellation and close (physical return first)."""
+
+    async def test_cancelled_write_blocks_close_until_physical_return(self):
+        io = WakeLedgerIO()
+        entered, release = threading.Event(), threading.Event()
+        order = []
+
+        def slow():
+            entered.set()
+            release.wait(5)
+            order.append("slow-finished")
+
+        task = asyncio.create_task(io.call(slow))
+        await asyncio.get_running_loop().run_in_executor(None, entered.wait)
+        task.cancel()
+        async def closing():
+            await io.close(lambda: order.append("close"))
+        close_task = asyncio.create_task(closing())
+        await asyncio.sleep(0.05)
+        self.assertEqual(order, [])                     # close cannot overtake the write
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await close_task
+        self.assertEqual(order, ["slow-finished", "close"])
+        with self.assertRaises(RuntimeError):
+            await io.call(lambda: None)                  # closed is terminal
 
 
 if __name__ == "__main__":
