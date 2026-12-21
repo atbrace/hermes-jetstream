@@ -40,6 +40,8 @@ jobs:
         run: python3 tests/auth_matrix.py
       - name: cluster drill (R=3, node kill, durable rebind)
         run: python3 tests/cluster_drill.py
+      - name: reconnect supervisor drill (hjs-rb1 outage + dead-task recovery)
+        run: python3 tests/reconnect_supervisor_drill.py
       - name: stop scratch nats-server
         if: always()
         run: kill "$(cat nats.pid)" 2>/dev/null || true

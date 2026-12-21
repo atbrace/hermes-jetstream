@@ -45,6 +45,8 @@ if [ -n "${NATS_BIN:-}" ]; then
   "$PY" tests/auth_matrix.py || fail=1
   note "silence drill (three silences + poison exhaustion)"
   "$PY" tests/silence_drill.py || fail=1
+  note "reconnect supervisor drill (hjs-rb1: outage + dead-task recovery)"
+  "$PY" tests/reconnect_supervisor_drill.py || fail=1
 fi
 
 note "RESULT"

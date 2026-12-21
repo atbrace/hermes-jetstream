@@ -1172,6 +1172,289 @@ class ReconnectLogging(unittest.TestCase):
         self.assertEqual(bus.reconnect_count, 0)
 
 
+class ReconnectSupervisor(unittest.TestCase):
+    """hjs-rb1: the bus supervisor takes over when nats-py's own reconnect
+    machinery dies. The 2026-12-03 estate incident (est-vzqhn): 17 ECONNREFUSED
+    retries, then the retry stream stopped forever mid-outage — nats-py's
+    _attempt_reconnect let a non-listed exception escape its task and the
+    exception was never retrieved, so nothing retried and nothing logged.
+    Council-reviewed (F1-F5): superseded-client closes must not re-stamp the
+    outage, retires during a rebuild window must win, zombies rebuild (nats-py
+    force_reconnect is a silent no-op there), backoff is for surfacing errors."""
+
+    class _Sub:
+        def __init__(self, name):
+            self.name = name
+            self.drained = False
+
+        async def drain(self):
+            self.drained = True
+
+        async def unsubscribe(self):
+            self.drained = True
+
+    class _Task:
+        """Stand-in for asyncio.Task's done()/exception() surface."""
+        def __init__(self, done=False, exc=None):
+            self._done, self._exc = done, exc
+
+        def done(self):
+            return self._done
+
+        def exception(self):
+            return self._exc
+
+    class _NC:
+        """Fake nats-py client. close() mimics the real one: nats-py's _close
+        fires disconnected_cb UNCONDITIONALLY (council F1)."""
+        def __init__(self, bus=None, *, connected=False, closed=False,
+                     reconnecting=False, task=None):
+            self.bus = bus
+            self.is_connected, self.is_closed = connected, closed
+            self.is_reconnecting = reconnecting
+            self._reconnection_task = task
+
+        async def close(self):
+            self.is_closed = True
+            if self.bus is not None:
+                await self.bus._on_disconnected()
+
+        def jetstream(self):
+            return object()
+
+    class _FakeNatsMod:
+        class NATS:
+            async def connect(self, *a, **kw):
+                pass
+
+            async def close(self):
+                pass
+
+            def jetstream(self):
+                return ReconnectSupervisor._NC(connected=True)
+
+    @staticmethod
+    def _bus(**over):
+        s = Settings()
+        for k, v in over.items():
+            setattr(s, k, v)
+        from hermes_jetstream.bus import NatsBus
+        return NatsBus(s, "t")
+
+    def _stub_rebind(self, bus):
+        """Patch nats + subscribe_wake so _rebuild completes hermetically;
+        returns (rebound_list, restore_fn)."""
+        import hermes_jetstream.bus as busmod
+        rebound = []
+        real = busmod.nats
+
+        async def fake_sub_wake(subject, queue, on_message):
+            rebound.append(queue)
+            sub = ReconnectSupervisor._Sub(queue)
+            bus._subs.append(sub)
+            bus._sub_by_queue[queue] = sub
+            return sub
+
+        bus.subscribe_wake = fake_sub_wake
+        busmod.nats = self._FakeNatsMod
+
+        def restore():
+            busmod.nats = real
+        return rebound, restore
+
+    def test_alive_task_is_left_alone(self):
+        bus = self._bus()
+        nc = self._NC(task=self._Task(done=False))
+        bus._nc = nc
+        asyncio.run(bus._supervise_tick())
+        self.assertFalse(nc.is_closed)  # no rebuild happened
+
+    def test_zombie_rebuilds_not_nudged(self):
+        # council F4: nats-py 2.16 force_reconnect() early-returns silently when
+        # not connected — the nudge branch can only spin; zombie must rebuild.
+        bus = self._bus()
+        nc = self._NC(bus, task=None, reconnecting=False)
+        bus._nc = nc
+        rebound, restore = self._stub_rebind(bus)
+        try:
+            with self.assertLogs("hermes_jetstream.bus", level="INFO") as logs:
+                asyncio.run(bus._supervise_tick())
+        finally:
+            restore()
+        self.assertTrue(any("zombie" in m for m in logs.output), logs.output)
+        self.assertTrue(any("supervisor rebuilt" in m for m in logs.output))
+        self.assertTrue(nc.is_closed)  # superseded client cleaned up
+        self.assertEqual(bus.reconnect_count, 1)
+
+    def test_reconnecting_microwindow_no_action(self):
+        # is_reconnecting but the task handle has not been set yet: wait a tick.
+        bus = self._bus()
+        nc = self._NC(bus, task=None, reconnecting=True)
+        bus._nc = nc
+        asyncio.run(bus._supervise_tick())
+        self.assertFalse(nc.is_closed)
+
+    def test_dead_task_is_logged_and_rebuilds(self):
+        bus = self._bus()
+        nc = self._NC(bus, task=self._Task(done=True, exc=RuntimeError("boom")))
+        bus._nc = nc
+        bus._wake_specs["q1"] = {"subject": "a.b", "queue": "q1",
+                                 "on_message": lambda msg: None}
+        rebound, restore = self._stub_rebind(bus)
+        try:
+            with self.assertLogs("hermes_jetstream.bus", level="INFO") as logs:
+                asyncio.run(bus._supervise_tick())
+        finally:
+            restore()
+        self.assertTrue(any("reconnect task died" in m and "boom" in m
+                            for m in logs.output), logs.output)
+        self.assertEqual(rebound, ["q1"])          # wake consumer re-bound
+        self.assertEqual(bus.reconnect_count, 1)   # counted as a reconnection
+        self.assertTrue(nc.is_closed)              # superseded client closed
+
+    def test_rebuild_close_does_not_restamp_outage(self):
+        # council F1: nats-py _close fires disconnected_cb unconditionally;
+        # the deliberate close of the superseded client must NOT re-stamp
+        # retrying_since on a healthy rebuilt bus nor log a bogus disconnected.
+        bus = self._bus()
+        nc = self._NC(bus, task=self._Task(done=True, exc=RuntimeError("boom")))
+        bus._nc = nc
+        rebound, restore = self._stub_rebind(bus)
+        try:
+            with self.assertLogs("hermes_jetstream.bus", level="INFO"):
+                asyncio.run(bus._supervise_tick())
+        finally:
+            restore()
+        self.assertIsNone(bus.retrying_since())
+
+    def test_retire_during_subscribe_does_not_resurrect(self):
+        # council F2: a deregister landing while a rebind subscribe is in
+        # flight must win — the fresh sub is drained, the dead spec stays dead.
+        import hermes_jetstream.bus as busmod
+        from nats.js.errors import NotFoundError
+        bus = self._bus()
+        started = asyncio.Event()
+
+        class _JS:
+            async def consumer_info(self, stream, durable):
+                raise NotFoundError()
+
+            async def subscribe(self, subject, **kw):
+                started.set()
+                await asyncio.sleep(0.01)  # the race window
+                return ReconnectSupervisor._Sub("q1")
+
+        bus._js = _JS()
+        bus._wake_specs["q1"] = {"subject": "a.b", "queue": "q1",
+                                 "on_message": lambda msg: None}
+
+        async def scenario():
+            task = asyncio.ensure_future(bus.subscribe_wake(
+                subject="a.b", queue="q1", on_message=lambda msg: None))
+            await started.wait()
+            await bus.retire_wake("q1")
+            return await task
+
+        sub = asyncio.run(scenario())
+        self.assertTrue(sub.drained)
+        self.assertEqual(bus._wake_specs, {})   # NOT resurrected
+        self.assertEqual(bus._subs, [])
+
+    def test_rebuild_backoff_grows_and_caps(self):
+        bus = self._bus(reconnect_wait_s=1, reconnect_max_wait_s=4)
+        slept = []
+        attempts = {"n": 0}
+        import hermes_jetstream.bus as busmod
+
+        class _FlakyNats:
+            class NATS:
+                async def connect(self, *a, **kw):
+                    attempts["n"] += 1
+                    if attempts["n"] <= 4:
+                        raise ConnectionRefusedError("down")
+
+                async def close(self):
+                    pass
+
+                def jetstream(self):
+                    return object()
+
+        real_nats, real_asyncio = busmod.nats, busmod.asyncio
+        busmod.nats = _FlakyNats
+        busmod.asyncio = types.SimpleNamespace(
+            **{k: getattr(asyncio, k) for k in
+               ("create_task", "CancelledError", "get_running_loop", "InvalidStateError")},
+            sleep=lambda d: slept.append(d) or asyncio.sleep(0),
+        )
+        try:
+            asyncio.run(bus._rebuild())
+        finally:
+            busmod.nats, busmod.asyncio = real_nats, real_asyncio
+        self.assertEqual(attempts["n"], 5)
+        self.assertEqual(slept, [1, 2, 4, 4])  # exponential, capped at reconnect_max_wait_s
+
+    def test_retire_wake_survives_rebind(self):
+        bus = self._bus()
+        sub = self._Sub("q1")
+        bus._wake_specs["q1"] = {"subject": "a.b", "queue": "q1",
+                                 "on_message": lambda msg: None}
+        bus._sub_by_queue["q1"] = sub
+        bus._subs.append(sub)
+        asyncio.run(bus.retire_wake("q1"))
+        self.assertTrue(sub.drained)
+        self.assertEqual(bus._wake_specs, {})
+        self.assertEqual(bus._subs, [])
+        asyncio.run(bus.retire_wake("q1"))  # idempotent
+
+    def test_retrying_since_set_only_while_down(self):
+        bus = self._bus()
+        self.assertIsNone(bus.retrying_since())
+        asyncio.run(bus._on_disconnected())
+        rs = bus.retrying_since()
+        self.assertIsNotNone(rs)
+        self.assertTrue(rs.endswith("Z"))
+        asyncio.run(bus._on_reconnected())
+        self.assertIsNone(bus.retrying_since())
+
+    def test_knobs_are_config_settable(self):
+        class _Ctx:
+            def get_config(self, key, default=None):
+                return {"reconnect_wait_s": 3, "reconnect_max_wait_s": 60,
+                        "ping_interval_s": 15,
+                        "reconnect_attempts": 50}.get(key, default)
+
+        s = Settings.from_plugin_ctx(_Ctx())
+        self.assertEqual(s.reconnect_wait_s, 3)
+        self.assertEqual(s.reconnect_max_wait_s, 60)
+        self.assertEqual(s.ping_interval_s, 15)
+        self.assertEqual(s.reconnect_attempts, 50)
+
+    def test_platform_extra_overlay_clamps_knobs(self):
+        # hjs-rb1 (council: overlay must not skip the floors): platforms
+        # ._extra reconnect knobs apply with the same clamps as plugin settings.
+        s = Settings()
+        extra = {"reconnect_wait_s": 0, "reconnect_max_wait_s": 1,
+                 "ping_interval_s": 15, "reconnect_attempts": 50,
+                 "connect_timeout_s": "7.5"}
+        pc = types.SimpleNamespace(extra=extra, token=None)
+        s2 = Settings.merge_platform_config(s, pc)
+        self.assertEqual(s2.reconnect_wait_s, 1)      # floored, no hot loop
+        self.assertEqual(s2.reconnect_max_wait_s, 2)  # floored
+        self.assertEqual(s2.ping_interval_s, 15)
+        self.assertEqual(s2.reconnect_attempts, 50)
+        self.assertEqual(s2.connect_timeout_s, 7.5)
+
+    def test_keepalive_reaches_client_kwargs(self):
+        from hermes_jetstream.bus import NatsBus
+        bus = NatsBus(Settings(ping_interval_s=15, reconnect_wait_s=4), "t")
+        kw = bus._client_kwargs()
+        self.assertEqual(kw["ping_interval"], 15)
+        self.assertEqual(kw["reconnect_time_wait"], 4)
+        bus0 = NatsBus(Settings(ping_interval_s=0), "t")
+        kw0 = bus0._client_kwargs()
+        self.assertNotIn("ping_interval", kw0)  # 0 defers to the library
+
+
 class LifecycleTapCounters(unittest.TestCase):
     """hjs-azz: the tap counts every emit decision; failures are loud."""
 
