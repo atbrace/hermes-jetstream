@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
 from .envelope import is_self_origin, parse_envelope, render_prompt
+from .ledger import WakeLedgerIO
 from .subject import matches_any
 
 logger = __import__("logging").getLogger("hermes_jetstream.wake")
@@ -49,6 +50,9 @@ class WakePipeline:
     # "nothing happened" and "working, nothing to do" and "shedding" are distinguishable
     # from the plugin's own surfaces (measured gap: docs/BATTLE-TEST.md).
     stats: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # the one ledger boundary for this pipeline's receipts: physical writes leave the
+    # loop and cancellation keeps custody (see WakeLedgerIO)
+    ledger_io: WakeLedgerIO = field(default_factory=WakeLedgerIO, kw_only=True, repr=False)
 
     def _stat(self, route_name: str, verdict: str, now: float, attempted: bool = True) -> None:
         s = self.stats.setdefault(route_name, {"attempted": 0, "last_attempt_ts": 0.0,
@@ -123,7 +127,7 @@ class WakePipeline:
                 return
             self.note_lost(route.name)
             if key:
-                self.ledger.mark_lost(key)
+                await self.ledger_io.call(self.ledger.mark_lost, key)
             logger.warning("[jetstream] wake LOST on final delivery: route=%s stream_seq=%s "
                            "deliveries=%d; server will not redeliver (recorded in wake-claims.db, "
                            "counted as lost=%d for this route)",
@@ -154,7 +158,7 @@ class WakePipeline:
         if not self._interval_ok(route, now):
             await _ack(msg)
             return "coalesced"
-        if dedupe_key and not self.ledger.claim(dedupe_key, route.name, now):
+        if dedupe_key and not await self.ledger_io.call(self.ledger.claim, dedupe_key, route.name, now):
             await _ack(msg)
             return "skipped_duplicate"
 
@@ -179,11 +183,11 @@ class WakePipeline:
                 await self._record_final_delivery(msg, route)
                 return "lost"
             if dedupe_key:
-                self.ledger.release(dedupe_key)
+                await self.ledger_io.call(self.ledger.release, dedupe_key)
             await _nak(msg)
             return "retry_refused"
         if dedupe_key:
-            self.ledger.complete(dedupe_key, now)
+            await self.ledger_io.call(self.ledger.complete, dedupe_key, now)
         await _ack(msg)
         return "dispatched"
 

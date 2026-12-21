@@ -6,6 +6,9 @@ dead-owner artifact and is re-dispatched (cron executions.db's dead-owner reclai
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+from functools import partial
 import sqlite3
 import threading
 import time
@@ -112,3 +115,44 @@ class WakeLedger:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+
+class WakeLedgerIO:
+    """One gateway-loop boundary for all operations on one wake ledger.
+
+    Every physical write runs on a worker thread behind a single gate, so the
+    loop never owns an SQLite commit (the stall that froze dispatch, heartbeats
+    and RPCs behind one receipt write). Cancellation keeps custody of the
+    outstanding write: the gate is not released, and no later operation — not
+    even close() — overtakes a commit that has not physically returned.
+    """
+
+    def __init__(self):
+        self._gate = asyncio.Lock()
+        self._closed = False
+
+    async def call(self, operation, *args):
+        async with self._gate:
+            if self._closed:
+                raise RuntimeError("wake ledger is closed")
+            return await self._worker(operation, *args)
+
+    async def close(self, operation):
+        async with self._gate:
+            if not self._closed:
+                self._closed = True
+                await self._worker(operation)
+
+    @staticmethod
+    async def _worker(operation, *args):
+        future = asyncio.get_running_loop().run_in_executor(None, partial(operation, *args))
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Cancellation must not release the gate while the physical write still owns it.
+            while not future.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait((future,))
+            if not future.cancelled():
+                future.exception()
+            raise
